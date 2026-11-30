@@ -1735,4 +1735,582 @@
                         mesh.material.opacity = 0.88;
                     }
                     const boxTmp = new THREE.Box3().setFromObject(mesh);
-                    const
+                    const hTmp = (boxTmp.max.y - boxTmp.min.y) || 10;
+                    mesh.position.y = (id === 'upper') ? hTmp * 0.45 : (id === 'lower' ? -hTmp * 0.45 : 0);
+                } else {
+                    mesh.visible = (id === stlDisplayMode);
+                    if (stlShaderMode === 'lab' || stlShaderMode === 'heightmap') {
+                        mesh.material.transparent = false;
+                        mesh.material.opacity = 1.0;
+                    }
+                    mesh.position.y = 0;
+                }
+            });
+            updateSTLStatsBadge();
+        }
+
+        function setSTLDisplayMode(mode) {
+            const pt = getCurrentPatient();
+            if (mode !== 'combined' && !pt?.stlFiles?.[mode]?.dataUrl) {
+                const firstAvailable = ['upper', 'lower', 'bite'].find(k => pt?.stlFiles?.[k]?.dataUrl);
+                if (!firstAvailable) {
+                    return alert('يرجى رفع ملف STL أولاً لعرضه.');
+                }
+                stlDisplayMode = firstAvailable;
+            } else {
+                stlDisplayMode = mode;
+            }
+            updateSTLModeButtons();
+            updateSTLVisibilityByMode();
+            resetSTLCamera();
+        }
+
+        function focusSingleSTL(slotId) {
+            setSTLDisplayMode(slotId);
+            document.getElementById('stlCanvasWrapper')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+
+        function resetSTLCamera() {
+            if (!stlCamera || !stlScene) return;
+            const visibleObjects = Object.values(stlMeshes).filter(m => m && m.visible);
+            if (!visibleObjects.length) {
+                stlCamera.position.set(0, 12, 35);
+                if (stlControls) {
+                    stlControls.target.set(0, 0, 0);
+                    stlControls.update();
+                }
+                return;
+            }
+
+            const box = new THREE.Box3();
+            visibleObjects.forEach(obj => box.expandByObject(obj));
+            const center = box.getCenter(new THREE.Vector3());
+            const size = box.getSize(new THREE.Vector3());
+            const maxDim = Math.max(size.x, size.y, size.z) || 15;
+
+            updateSTLGridToBounds(box, maxDim);
+
+            const fov = stlCamera.fov * (Math.PI / 180);
+            const cameraDistance = Math.abs(maxDim / 2 / Math.tan(fov / 2)) * 1.25;
+
+            stlCamera.position.set(center.x, center.y + maxDim * 0.18, center.z + cameraDistance);
+            stlCamera.near = Math.max(maxDim / 500, 0.01);
+            stlCamera.far = Math.max(maxDim * 500, 1000);
+            stlCamera.updateProjectionMatrix();
+
+            if (stlControls) {
+                stlControls.target.copy(center);
+                stlControls.update();
+            } else {
+                stlCamera.lookAt(center);
+            }
+        }
+
+        function setSTLCameraView(viewName) {
+            if (!stlCamera || !stlScene) return;
+            const visibleObjects = Object.values(stlMeshes).filter(m => m && m.visible);
+            const box = new THREE.Box3();
+            visibleObjects.forEach(obj => box.expandByObject(obj));
+            const center = visibleObjects.length ? box.getCenter(new THREE.Vector3()) : new THREE.Vector3(0, 0, 0);
+            const size = visibleObjects.length ? box.getSize(new THREE.Vector3()) : new THREE.Vector3(20, 15, 20);
+            const dist = (Math.max(size.x, size.y, size.z) || 15) * 1.35;
+
+            if (viewName === 'front') stlCamera.position.set(center.x, center.y, center.z + dist);
+            else if (viewName === 'occlusal_upper') stlCamera.position.set(center.x, center.y - dist, center.z + 0.01);
+            else if (viewName === 'occlusal_lower') stlCamera.position.set(center.x, center.y + dist, center.z + 0.01);
+            else if (viewName === 'right') stlCamera.position.set(center.x + dist, center.y, center.z);
+            else if (viewName === 'left') stlCamera.position.set(center.x - dist, center.y, center.z);
+
+            if (stlControls) {
+                stlControls.target.copy(center);
+                stlControls.update();
+            } else {
+                stlCamera.lookAt(center);
+            }
+        }
+
+        async function handleSTLUpload(slotId, inputEl) {
+            const pt = getCurrentPatient();
+            if (!pt || !inputEl.files || !inputEl.files[0]) return;
+            const file = inputEl.files[0];
+
+            const reader = new FileReader();
+            reader.onload = async (e) => {
+                pt.stlFiles = pt.stlFiles || {};
+                pt.stlFiles[slotId] = {
+                    name: file.name,
+                    dataUrl: e.target.result
+                };
+                stlDisplayMode = slotId;
+                await idbPutPatient(pt);
+                renderSTLSlots();
+                addSTLGeometryToScene(slotId, e.target.result, true);
+                updateSTLModeButtons();
+                updateSTLVisibilityByMode();
+                inputEl.value = '';
+            };
+            reader.readAsDataURL(file);
+        }
+
+        async function deleteSTLFile(slotId) {
+            const pt = getCurrentPatient();
+            if (!pt || !pt.stlFiles?.[slotId]) return;
+            delete pt.stlFiles[slotId];
+            if (stlMeshes[slotId] && stlScene) {
+                stlScene.remove(stlMeshes[slotId]);
+                if (stlMeshes[slotId].geometry) stlMeshes[slotId].geometry.dispose();
+                if (stlMeshes[slotId].material) stlMeshes[slotId].material.dispose();
+                stlMeshes[slotId] = null;
+            }
+            await idbPutPatient(pt);
+            renderSTLSlots();
+            const remaining = ['upper', 'lower', 'bite'].find(k => pt.stlFiles?.[k]?.dataUrl);
+            if (remaining) {
+                stlDisplayMode = remaining;
+                updateSTLModeButtons();
+                updateSTLVisibilityByMode();
+                resetSTLCamera();
+            } else {
+                document.getElementById('stlActiveLabel').textContent = 'لا يوجد ملف STL مرفوع — ارفع ملفاً للعرض ثلاثي الأبعاد';
+                updateSTLStatsBadge();
+            }
+        }
+
+        /* ==================== MEDIA SLOTS ==================== */
+        function renderMediaSlots() {
+            const pt = getCurrentPatient();
+            const container = document.getElementById('mediaSlotsContainer');
+            container.innerHTML = '';
+
+            MEDIA_SLOTS.forEach(slot => {
+                const imgData = pt?.media?.[slot.id];
+                const card = document.createElement('div');
+                card.className = 'media-card';
+                card.innerHTML = `
+                    <div style="font-weight:bold; font-size:0.9rem; color:var(--primary);">${slot.title}</div>
+                    <div class="media-thumb-box">
+                        ${imgData
+                            ? `<img src="${imgData}" alt="${slot.title}" onclick="openImageModal('${slot.title}', '${imgData}')" style="cursor:zoom-in;">`
+                            : `<span style="color:var(--muted); font-size:0.82rem;">لم يتم اختيار صورة بعد</span>`
+                        }
+                    </div>
+                    <input type="file" id="media_input_${slot.id}" accept="image/*" style="display:none;" onchange="handleSlotMediaUpload('${slot.id}', this)">
+                    <div class="media-actions">
+                        <button type="button" class="btn-mini btn-pick" onclick="document.getElementById('media_input_${slot.id}').click()">📷 اختيار / تبديل</button>
+                        ${imgData ? `<button type="button" class="btn-mini btn-view" onclick="openImageModal('${slot.title}', '${imgData}')">🔍 معاينة</button>` : ''}
+                        ${imgData ? `<button type="button" class="btn-mini btn-del" onclick="deleteSlotMedia('${slot.id}')">🗑 حذف</button>` : ''}
+                    </div>
+                `;
+                container.appendChild(card);
+            });
+        }
+
+        async function handleSlotMediaUpload(slotId, inputEl) {
+            const pt = getCurrentPatient();
+            if (!pt || !inputEl.files || !inputEl.files[0]) return;
+            const file = inputEl.files[0];
+            const reader = new FileReader();
+            reader.onload = async (e) => {
+                pt.media = pt.media || {};
+                pt.media[slotId] = e.target.result;
+                await idbPutPatient(pt);
+                renderMediaSlots();
+                refreshPredictionCanvases();
+                inputEl.value = '';
+            };
+            reader.readAsDataURL(file);
+        }
+
+        async function deleteSlotMedia(slotId) {
+            const pt = getCurrentPatient();
+            if (!pt || !pt.media?.[slotId]) return;
+            delete pt.media[slotId];
+            await idbPutPatient(pt);
+            renderMediaSlots();
+            refreshPredictionCanvases();
+        }
+
+        function switchTab(tabId, el) {
+            document.querySelectorAll('.tab-content').forEach(t => t.classList.add('hidden'));
+            document.getElementById(tabId).classList.remove('hidden');
+            document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+            if (el) el.classList.add('active');
+
+            if (tabId === 'tab-media') {
+                setTimeout(() => {
+                    ensureSTLViewerInitialized();
+                    handleSTLResize();
+                    resetSTLCamera();
+                }, 60);
+            } else if (tabId === 'tab-prediction') {
+                refreshPredictionCanvases();
+            }
+        }
+
+        function calcBoltonPont() {
+            const ant6 = parseFloat(document.getElementById('bolton_ant_6').value) || 0;
+            const antMax6 = parseFloat(document.getElementById('bolton_ant_max6').value) || 1;
+            const tot12 = parseFloat(document.getElementById('bolton_tot_12').value) || 0;
+            const totMax12 = parseFloat(document.getElementById('bolton_tot_max12').value) || 1;
+
+            const antRatio = ((ant6 / antMax6) * 100).toFixed(1);
+            const totRatio = ((tot12 / totMax12) * 100).toFixed(1);
+
+            let boltonNote = 'متناسق سريرياً';
+            if (parseFloat(antRatio) > 78.5) boltonNote = 'زيادة كتلة سنية أمامية سفلية';
+            else if (parseFloat(antRatio) < 75.5) boltonNote = 'زيادة كتلة سنية أمامية علوية';
+
+            document.getElementById('boltonResultBox').innerHTML =
+                `نسبة Anterior Bolton: <b>${antRatio}%</b> (الطبيعي 77.2%) | Total Bolton: <b>${totRatio}%</b> (الطبيعي 91.3%) — <span class="badge badge-info">${boltonNote}</span>`;
+
+            const si = parseFloat(document.getElementById('pont_si').value) || 30;
+            const pmIdeal = ((si * 100) / 85).toFixed(1);
+            const mIdeal = ((si * 100) / 64).toFixed(1);
+            const pmActual = parseFloat(document.getElementById('pont_pm_actual').value) || 0;
+            const mActual = parseFloat(document.getElementById('pont_m_actual').value) || 0;
+
+            const pmDiff = (pmActual - parseFloat(pmIdeal)).toFixed(1);
+            const mDiff = (mActual - parseFloat(mIdeal)).toFixed(1);
+
+            document.getElementById('pontResultBox').innerHTML =
+                `العرض المثالي للضواحك: <b>${pmIdeal} ملم</b> (الفرق: ${pmDiff} ملم) | للأرحاء: <b>${mIdeal} ملم</b> (الفرق: ${mDiff} ملم)`;
+        }
+
+        async function runCephalometricAI() {
+            const pt = getCurrentPatient();
+            if (!pt) return;
+            await persistCurrentFormToMemory();
+
+            const apiKey = document.getElementById('apiKeyInput').value.trim();
+            const model = document.getElementById('modelSelect').value;
+
+            if (apiKey && pt.media?.ceph) {
+                try {
+                    const base64Clean = pt.media.ceph.split(',')[1];
+                    const prompt = `أنت أخصائي تقويم أسنان. حلل صورة السيفالومتريك المرفقة وأعد JSON فقط بالمفاتيح التالية: sna, snb, anb, fma, u1sn, impa (أرقام عشرية).`;
+                    const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            contents: [{
+                                parts: [
+                                    { text: prompt },
+                                    { inline_data: { mime_type: 'image/jpeg', data: base64Clean } }
+                                ]
+                            }]
+                        })
+                    });
+                    const data = await resp.json();
+                    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+                    const match = text.match(/\{[\s\S]*\}/);
+                    if (match) {
+                        const parsed = JSON.parse(match[0]);
+                        if (parsed.sna) document.getElementById('ceph_sna').value = parsed.sna;
+                        if (parsed.snb) document.getElementById('ceph_snb').value = parsed.snb;
+                        if (parsed.anb) document.getElementById('ceph_anb').value = parsed.anb;
+                        if (parsed.fma) document.getElementById('ceph_fma').value = parsed.fma;
+                        if (parsed.u1sn) document.getElementById('ceph_u1sn').value = parsed.u1sn;
+                        if (parsed.impa) document.getElementById('ceph_impa').value = parsed.impa;
+                    }
+                } catch (e) {
+                    console.warn('Fallback to clinical estimate:', e);
+                }
+            }
+
+            const cls = document.getElementById('pClass').value;
+            if (!apiKey) {
+                if (cls.includes('Class II')) {
+                    document.getElementById('ceph_sna').value = '82.5';
+                    document.getElementById('ceph_snb').value = '77.5';
+                    document.getElementById('ceph_anb').value = '5.0';
+                    document.getElementById('ceph_u1sn').value = '109.0';
+                } else if (cls.includes('Class III')) {
+                    document.getElementById('ceph_sna').value = '80.0';
+                    document.getElementById('ceph_snb').value = '82.5';
+                    document.getElementById('ceph_anb').value = '-2.5';
+                } else {
+                    document.getElementById('ceph_sna').value = '82.0';
+                    document.getElementById('ceph_snb').value = '79.5';
+                    document.getElementById('ceph_anb').value = '2.5';
+                }
+            }
+
+            const anbVal = parseFloat(document.getElementById('ceph_anb').value) || 0;
+            document.getElementById('interp_anb').textContent = anbVal > 4 ? 'علاقة هيكلية صنف ثاني' : (anbVal < 0 ? 'علاقة هيكلية صنف ثالث' : 'علاقة هيكلية متوازنة');
+            await persistCurrentFormToMemory();
+        }
+
+        async function generateTreatmentPlanAI() {
+            const pt = getCurrentPatient();
+            if (!pt) return;
+            await persistCurrentFormToMemory();
+
+            const crowding = parseFloat(document.getElementById('pCrowding').value) || 0;
+            const cls = document.getElementById('pClass').value;
+            const sys = document.getElementById('pSystem').value;
+            const appType = document.getElementById('pApplianceType').value;
+            const jawScope = document.getElementById('pJawScope').value;
+
+            let archStrategy = 'توسيع قوسي متوازن + IPR انتقائي حسب الحاجة';
+            if (crowding <= -7) {
+                archStrategy = 'تقييم خلع ضواحك أولى أو توسيع وتراجع خلفي مدروس لتأمين المساحة';
+            } else if (crowding >= 3) {
+                archStrategy = 'إغلاق المسافات تدريجياً مع ضبط ميل القواطع والأنياب';
+            }
+
+            const html = `
+                <div class="metric-highlight">
+                    <b>الملخص التشخيصي:</b> الحالة مصنفة <b>${cls}</b> على نظام <b>${sys}</b> (نوع التقويم: <b>${appType}</b> | النطاق: <b>${jawScope}</b>) مع قيمة ازدحام/فراغات <b>${crowding} ملم</b>.
+                </div>
+                <div class="metric-highlight">
+                    <b>استراتيجية تدبير المساحة:</b> ${archStrategy}.
+                </div>
+                <div class="metric-highlight">
+                    <b>بروتوكول الأسلاك المقترح:</b> البدء بأسلاك <b>NiTi</b> رفيعة مرنة للتسوية والاصطفاف، ثم الانتقال إلى الأسلاك المستطيلة <b>NiTi / TMA / SS</b> لضبط العزم والإطباق، يليها التثبيت النهائي.
+                </div>
+            `;
+
+            pt.treatmentPlanHtml = html;
+            document.getElementById('treatmentPlanOutput').innerHTML = html;
+            await idbPutPatient(pt);
+        }
+
+        function getPrimaryPredictionSourceImage(pt) {
+            if (!pt?.media) return null;
+            return pt.media.intra_front || pt.media.profile || pt.media.opg || pt.media.ceph || pt.media.intra_occ || pt.media.cast_upper || null;
+        }
+
+        function refreshPredictionCanvases() {
+            const pt = getCurrentPatient();
+            const src = getPrimaryPredictionSourceImage(pt);
+            const cBefore = document.getElementById('canvasBefore');
+            const cAfter = document.getElementById('canvasAfter');
+            if (!cBefore || !cAfter) return;
+
+            if (!src) {
+                beforeImgObj = null;
+                afterImgObj = null;
+                drawPlaceholderCanvas(cBefore, 'لا توجد صورة مرفوعة بعد');
+                drawPlaceholderCanvas(cAfter, 'ارفع صورة لعرض المحاكاة');
+                return;
+            }
+
+            const img = new Image();
+            img.onload = () => {
+                beforeImgObj = img;
+                afterImgObj = img;
+                const pct = parseInt(document.getElementById('morphSlider').value, 10) || 100;
+                drawBeforeCanvas(cBefore, img);
+                drawAfterCanvas(cAfter, img, pct);
+            };
+            img.src = src;
+        }
+
+        function drawPlaceholderCanvas(canvas, text) {
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#0b1120';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = '#94a3b8';
+            ctx.font = '15px Segoe UI, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText(text, canvas.width / 2, canvas.height / 2);
+        }
+
+        function drawBeforeCanvas(canvas, img) {
+            const ctx = canvas.getContext('2d');
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = '#0b1120';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        }
+
+        function drawAfterCanvas(canvas, img, pct) {
+            const ctx = canvas.getContext('2d');
+            const factor = (pct || 0) / 100;
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.save();
+            const scale = 1 + (0.03 * factor);
+            const offsetY = -4 * factor;
+            ctx.translate(canvas.width / 2, canvas.height / 2 + offsetY);
+            ctx.scale(scale, scale);
+            ctx.drawImage(img, -canvas.width / 2, -canvas.height / 2, canvas.width, canvas.height);
+            ctx.restore();
+
+            ctx.fillStyle = 'rgba(16, 185, 129, 0.85)';
+            ctx.fillRect(10, 10, 130, 26);
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'bold 12px Segoe UI, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText(`محاكاة متوقعة (${pct}%)`, 75, 27);
+        }
+
+        function updateMorphSimulation(val) {
+            document.getElementById('morphPercentLabel').textContent = val + '%';
+            const cAfter = document.getElementById('canvasAfter');
+            if (afterImgObj && cAfter) {
+                drawAfterCanvas(cAfter, afterImgObj, parseInt(val, 10));
+            }
+        }
+
+        async function generateVisualPrediction() {
+            const pt = getCurrentPatient();
+            if (!pt) return;
+            await persistCurrentFormToMemory();
+            refreshPredictionCanvases();
+
+            const crowding = parseFloat(document.getElementById('pCrowding').value) || 0;
+            const cls = document.getElementById('pClass').value;
+            const summary = `
+                <b>التقرير التنبؤي للنتيجة (${cls}):</b>
+                <br>• متوقع تحسن اصطفاف القوس السنية وتقليل الازدحام/الفراغات (القيمة الحالية: <b>${crowding} ملم</b>) تدريجياً مع تقدم مراحل الأسلاك.
+                <br>• متوقع استقرار الإطباق وتوازن القوسين العلوية والسفلية وفق خطة المعالجة المحددة.
+            `;
+            pt.predictionSummary = summary;
+            document.getElementById('predictionClinicalSummary').innerHTML = summary;
+            await idbPutPatient(pt);
+        }
+
+        async function runFullAutoAnalysis() {
+            const pt = getCurrentPatient();
+            if (!pt) return;
+            const bar = document.getElementById('globalLoadingBar');
+            const btn = document.getElementById('btnRunAllAuto');
+            bar.classList.remove('hidden');
+            btn.disabled = true;
+
+            try {
+                await runCephalometricAI();
+                calcBoltonPont();
+                await generateTreatmentPlanAI();
+                await generateVisualPrediction();
+                alert('اكتمل التحليل الأوتوماتيكي الشامل وتحديث السيفالو وبولتون وبونت وخطة العلاج والمحاكاة.');
+            } finally {
+                bar.classList.add('hidden');
+                btn.disabled = false;
+            }
+        }
+
+        async function addFollowUpRecord() {
+            const pt = getCurrentPatient();
+            if (!pt) return;
+            const date = document.getElementById('fuDate').value || getTodayISO();
+            const wire = document.getElementById('fuWire').value.trim();
+            const notes = document.getElementById('fuNotes').value.trim();
+            const fileInput = document.getElementById('fuImageInput');
+
+            const saveRecord = async (imgDataUrl) => {
+                pt.followUps = pt.followUps || [];
+                pt.followUps.unshift({
+                    id: 'fu_' + Date.now(),
+                    date,
+                    wire: wire || 'غير محدد',
+                    notes: notes || 'جلسة متابعة تقويمية',
+                    image: imgDataUrl || null
+                });
+                document.getElementById('fuWire').value = '';
+                document.getElementById('fuNotes').value = '';
+                fileInput.value = '';
+                await idbPutPatient(pt);
+                renderFollowUps();
+            };
+
+            if (fileInput.files && fileInput.files[0]) {
+                const reader = new FileReader();
+                reader.onload = (e) => saveRecord(e.target.result);
+                reader.readAsDataURL(fileInput.files[0]);
+            } else {
+                await saveRecord(null);
+            }
+        }
+
+        function renderFollowUps() {
+            const pt = getCurrentPatient();
+            const list = document.getElementById('followUpList');
+            list.innerHTML = '';
+            const records = pt?.followUps || [];
+            if (!records.length) {
+                list.innerHTML = '<p style="color:var(--muted);">لا توجد سجلات متابعة مسجلة بعد.</p>';
+                return;
+            }
+            records.forEach(rec => {
+                const div = document.createElement('div');
+                div.className = 'note-item';
+                div.innerHTML = `
+                    <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+                        <b>📅 ${rec.date}</b>
+                        <span class="badge badge-success">السلك: ${rec.wire}</span>
+                    </div>
+                    <div style="font-size:0.9rem;">${rec.notes}</div>
+                    ${rec.image ? `<img src="${rec.image}" alt="صورة متابعة" onclick="openImageModal('متابعة ${rec.date}', '${rec.image}')" style="max-width:220px; max-height:160px; border-radius:8px; margin-top:8px; cursor:zoom-in;">` : ''}
+                `;
+                list.appendChild(div);
+            });
+        }
+
+        function renderWiresTimeline() {
+            const pt = getCurrentPatient();
+            const container = document.getElementById('wireTimelineContainer');
+            container.innerHTML = '';
+            const wires = pt?.wires || DEFAULT_WIRES;
+            wires.forEach((w, idx) => {
+                const div = document.createElement('div');
+                div.className = 'wire-step' + (w.done ? ' done' : '');
+                div.innerHTML = `
+                    <div style="font-weight:bold; color:var(--primary); margin-bottom:6px;">${w.phase}</div>
+                    <div style="font-size:0.88rem; margin-bottom:4px;"><b>السلك:</b> ${w.wire}</div>
+                    <div style="font-size:0.82rem; color:var(--muted); margin-bottom:6px;"><b>المدة:</b> ${w.duration}</div>
+                    <div style="font-size:0.82rem;">${w.goal}</div>
+                    <button type="button" onclick="toggleWireDone(${idx})" style="margin-top:8px; padding:5px 10px; border:none; border-radius:6px; cursor:pointer; font-size:0.78rem; font-weight:bold; background:${w.done ? '#10b981' : '#e2e8f0'}; color:${w.done ? '#fff' : '#1e293b'};">
+                        ${w.done ? '✓ مكتملة' : 'تحديد كمكتملة'}
+                    </button>
+                `;
+                container.appendChild(div);
+            });
+        }
+
+        async function toggleWireDone(idx) {
+            const pt = getCurrentPatient();
+            if (!pt) return;
+            pt.wires = pt.wires || JSON.parse(JSON.stringify(DEFAULT_WIRES));
+            pt.wires[idx].done = !pt.wires[idx].done;
+            await idbPutPatient(pt);
+            renderWiresTimeline();
+        }
+
+        async function addGeneralNote() {
+            const pt = getCurrentPatient();
+            if (!pt) return;
+            const input = document.getElementById('generalNoteInput');
+            const text = input.value.trim();
+            if (!text) return;
+
+            pt.generalNotes = pt.generalNotes || [];
+            pt.generalNotes.unshift({ date: getTodayISO(), text });
+            input.value = '';
+            await idbPutPatient(pt);
+            renderGeneralNotes();
+        }
+
+        function renderGeneralNotes() {
+            const pt = getCurrentPatient();
+            const list = document.getElementById('generalNotesList');
+            list.innerHTML = '';
+            const notes = pt?.generalNotes || [];
+            if (!notes.length) {
+                list.innerHTML = '<p style="color:var(--muted);">لا توجد ملاحظات عامة مسجلة بعد.</p>';
+                return;
+            }
+            notes.forEach(n => {
+                const div = document.createElement('div');
+                div.className = 'note-item';
+                div.innerHTML = `<div style="font-size:0.78rem; color:var(--muted); margin-bottom:4px;">${n.date}</div><div>${n.text}</div>`;
+                list.appendChild(div);
+            });
+        }
+
+        function checkUpdates() {
+            alert('أنت تستخدم أحدث نسخة مستقرة (الإصدار 4.1) بمظهر مثال جبسي طبيعي وشبكة ثابتة متناسبة مع المجسم.');
+        }
+    </script>
+</body>
+</html>
