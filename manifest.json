@@ -10,12 +10,12 @@
   "theme_color": "#0f4c81",
   "icons": [
     {
-      "src": "ortho_resized(1).png",
+      "src": "image.png",
       "sizes": "192x192",
       "type": "image/png"
     },
     {
-      "src": "ortho_resized.png",
+      "src": "image.png",
       "sizes": "512x512",
       "type": "image/png"
     }
